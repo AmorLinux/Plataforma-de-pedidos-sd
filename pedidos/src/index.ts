@@ -1,4 +1,6 @@
 import express, {Request, Response} from "express"
+import * as grpc from "@grpc/grpc-js"
+import { reservar } from "./inventario-grpc"
 import {randomUUID} from "node:crypto"
 import path from "node:path"
 import {Worker} from "node:worker_threads"
@@ -12,6 +14,14 @@ const TIMEOUT_MS = Number(process.env.TIMEOUT_MS ?? 2000);
 const READINESS_TIMEOUT_MS = 1000;
 const N_REPORTE_POR_DEFECTO = 5_000_000;
 const N_REPORTE_MAXIMO = 50_000_000;
+
+const HTTP_DE: Record<number, number> = {
+    [grpc.status.INVALID_ARGUMENT]: 400,
+    [grpc.status.NOT_FOUND]: 400,
+    [grpc.status.FAILED_PRECONDITION]: 409,
+    [grpc.status.DEADLINE_EXCEEDED]: 504,
+    [grpc.status.UNAVAILABLE]: 503,
+};
 
 interface Pedido{
     id:string;
@@ -153,38 +163,18 @@ app.post("/pedidos", async(req:Request, res:Response) => {
         res.status(200).json(existente);
         return;
     }
-    const inicio = performance.now();
+    
     try {
-        const r = await fetch(
-            INVENTARIO_URL + "/stock/" + encodeURIComponent(sku) + "/reservar",
-            {
-            method: "POST",
-            headers: { "content-type": "application/json", "idempotency-key": id },
-            body: JSON.stringify({ cantidad }),
-            signal: AbortSignal.timeout(TIMEOUT_MS),
-            }
-        );
-
-        if (r.status === 404) { res.status(400).json({ error: "sku no encontrado en inventario " + sku }); return; }
-        if (r.status === 409) {
-            const detalle = await r.json().catch(() => ({}));
-            res.status(409).json(detalle);
-            return;
-        }
-        if (!r.ok)            { res.status(503).json({ error: "inventario respondió " + r.status }); return; }
+        await reservar(sku, cantidad, TIMEOUT_MS);
 
         const pedido: Pedido = { id, sku, cantidad, creadoEn: new Date().toISOString() };
         pedidos.push(pedido);
-        res.status(201).json(pedido);   // ← ojo: antes mandabas el array completo
-    
+        res.status(201).json(pedido);
     } catch (error) {
-        const duracionMs = Math.round(performance.now() -inicio);
-        const e = error as Error & { cause ?: { code?:string }};
-        const motivo = e.name === "TimeoutError"
-        ? "inventario no respondio en " + TIMEOUT_MS + " ms":
-        "No se pudo conectar con Inventario " + (e.cause?.code ?? e.message);
-        console.error("pedidos " + motivo);
-        res.status(503).json({error: "inventario no disponible ", motivo, duracionMs, id});
+        const e = error as grpc.ServiceError;
+        const codigoHttp = HTTP_DE[e.code] ?? 500;   // 500 si es un código no previsto
+        console.error("pedidos: falló la reserva gRPC", e.code, e.details);
+        res.status(codigoHttp).json({ error: e.details ?? e.message, code: e.code });
     }
     
 });
